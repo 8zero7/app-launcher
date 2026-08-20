@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="$ROOT/config.yml"
 
 # Defaults (overridden by config.yml when present)
-TITLE="HFS"
+TITLE="My Apps"
 PROCFILE="$ROOT/Procfile"
 PREBOOT="$ROOT/boot.sh"
 
@@ -24,7 +24,7 @@ Usage: ./dev [options]
   -h, --help     this message
 
 config.yml (optional, next to this script):
-  title     menu / mprocs title (default: HFS)
+  title     menu / mprocs title (default: My Apps)
   procfile  Procfile path, relative to this dir (default: Procfile)
   preboot   pre-boot script path (default: boot.sh)
 
