@@ -1,0 +1,4 @@
+# ./dev launcher
+title: My Apps
+procfile: Procfile
+preboot: boot.sh

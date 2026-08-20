@@ -1,0 +1,10 @@
+# Copy to Procfile and point each process at your app.
+#
+#   cp Procfile.example Procfile
+#   cp boot.example.sh boot.sh
+#   cp config.example.yml config.yml
+#   ./dev
+
+web: echo "start your web app here"
+api: echo "start your api here"
+worker: echo "start your worker here"

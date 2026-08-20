@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# Interactive picker for a Procfile, then mprocs (apps left, logs right).
+# Compatible with macOS /bin/bash 3.2 (no mapfile, no stolen TTY).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG="$ROOT/config.yml"
+
+# Defaults (overridden by config.yml when present)
+TITLE="HFS"
+PROCFILE="$ROOT/Procfile"
+PREBOOT="$ROOT/boot.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./dev [options]
+
+  (no args)      checkbox UI, then mprocs (apps left, logs right)
+  --all          start every Procfile process
+  --no-preboot   skip the pre-boot prompt
+  --no-infra     alias for --no-preboot
+  --stream       interleaved Overmind logs
+  -l a,b,c       start these processes (skip the picker)
+  -h, --help     this message
+
+config.yml (optional, next to this script):
+  title     menu / mprocs title (default: HFS)
+  procfile  Procfile path, relative to this dir (default: Procfile)
+  preboot   pre-boot script path (default: boot.sh)
+
+The pre-boot prompt only appears if that script exists.
+
+Requires mprocs (brew install mprocs). Optional: gum.
+--stream requires Overmind.
+
+mprocs keys:  ↑↓/jk select   C-a focus logs   r restart   x stop   q quit
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+need_mprocs() {
+  command -v mprocs >/dev/null 2>&1 || die "mprocs not found — brew install mprocs"
+}
+
+need_overmind() {
+  command -v overmind >/dev/null 2>&1 || die "overmind not found — brew install overmind tmux"
+}
+
+trim() {
+  local s=$1
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+strip_quotes() {
+  local s=$1
+  case "$s" in
+    \"*\") s="${s#\"}"; s="${s%\"}" ;;
+    \'*\') s="${s#\'}"; s="${s%\'}" ;;
+  esac
+  printf '%s' "$s"
+}
+
+resolve_path() {
+  local p=$1
+  case "$p" in
+    /*) printf '%s' "$p" ;;
+    *) printf '%s/%s' "$ROOT" "$p" ;;
+  esac
+}
+
+# Flat YAML only: title / procfile / preboot
+load_config() {
+  [[ -f "$CONFIG" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    [[ "$line" == *:* ]] || continue
+    key=$(trim "${line%%:*}")
+    val=$(strip_quotes "$(trim "${line#*:}")")
+    case "$key" in
+      title) TITLE=$val ;;
+      procfile) PROCFILE=$(resolve_path "$val") ;;
+      preboot) PREBOOT=$(resolve_path "$val") ;;
+    esac
+  done <"$CONFIG"
+}
+
+# Kill Charm's default hot-pink (212). Cyan matches the built-in picker.
+gum_theme() {
+  export GUM_CHOOSE_CURSOR_FOREGROUND=51
+  export GUM_CHOOSE_HEADER_FOREGROUND=81
+  export GUM_CHOOSE_SELECTED_FOREGROUND=51
+  export GUM_CHOOSE_ITEM_FOREGROUND=252
+  export GUM_CONFIRM_PROMPT_FOREGROUND=252
+  export GUM_CONFIRM_SELECTED_FOREGROUND=234
+  export GUM_CONFIRM_SELECTED_BACKGROUND=51
+  export GUM_CONFIRM_UNSELECTED_FOREGROUND=250
+  export GUM_CONFIRM_UNSELECTED_BACKGROUND=236
+}
+
+# Process names from the Procfile (comments / blanks skipped).
+load_processes() {
+  local line name
+  processes=()
+  [[ -f "$PROCFILE" ]] || die "missing Procfile at $PROCFILE"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    name="${line%%:*}"
+    name="${name#"${name%%[![:space:]]*}"}"
+    name="${name%"${name##*[![:space:]]}"}"
+    [[ -n "$name" ]] && processes+=("$name")
+  done <"$PROCFILE"
+  ((${#processes[@]})) || die "no processes in $PROCFILE"
+}
+
+join_csv() {
+  local IFS=,
+  printf '%s' "$*"
+}
+
+procfile_cmd() {
+  local want="$1" line name cmd
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    name="${line%%:*}"
+    name="${name#"${name%%[![:space:]]*}"}"
+    name="${name%"${name##*[![:space:]]}"}"
+    cmd="${line#*:}"
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    if [[ "$name" == "$want" ]]; then
+      printf '%s' "$cmd"
+      return 0
+    fi
+  done <"$PROCFILE"
+  return 1
+}
+
+yaml_quote() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  printf '"%s"' "$s"
+}
+
+write_mprocs_config() {
+  local dest="$1" name cmd
+  {
+    echo "proc_list_width: 28"
+    echo "procs:"
+    for name in "${selected[@]}"; do
+      cmd=$(procfile_cmd "$name") || die "unknown process: $name"
+      printf '  %s:\n' "$name"
+      printf '    cwd: %s\n' "$ROOT"
+      printf '    shell: %s\n' "$(yaml_quote "$cmd")"
+      echo "    autostart: true"
+    done
+  } >"$dest"
+}
+
+start_mprocs() {
+  ((${#selected[@]})) || die "nothing selected"
+  need_mprocs
+  cd "$ROOT"
+  local tmp cfg
+  tmp=$(mktemp -t dev-mprocs) || die "mktemp failed"
+  cfg="${tmp}.yaml"
+  mv "$tmp" "$cfg"
+  write_mprocs_config "$cfg"
+  exec mprocs --config "$cfg" --proc-list-title "$TITLE"
+}
+
+start_overmind_stream() {
+  ((${#selected[@]})) || die "nothing selected"
+  need_overmind
+  cd "$ROOT"
+  export OVERMIND_NO_PORT=1
+  if ((${#selected[@]} == ${#processes[@]})); then
+    exec overmind start -N --any-can-die -f "$PROCFILE"
+  fi
+  exec overmind start -N --any-can-die -f "$PROCFILE" -l "$(join_csv "${selected[@]}")"
+}
+
+run_preboot() {
+  if [[ -x "$PREBOOT" ]]; then
+    "$PREBOOT"
+  else
+    bash "$PREBOOT"
+  fi
+}
+
+maybe_run_preboot() {
+  [[ "$WANT_PREBOOT_PROMPT" == true ]] || return 0
+  [[ -f "$PREBOOT" ]] || return 0
+
+  local ok=false status=0
+  if command -v gum >/dev/null 2>&1; then
+    gum_theme
+    gum confirm --default=false "Run pre-boot script?" || status=$?
+    case "$status" in
+      0) ok=true ;;
+      1) ;;
+      *)
+        exit "$status"
+        ;;
+    esac
+  else
+    printf '\n  Run pre-boot script? [y/N] '
+    local reply
+    read -r reply || exit 130
+    [[ "$reply" =~ ^[Yy] ]] && ok=true
+  fi
+
+  if [[ "$ok" == true ]]; then
+    run_preboot
+  fi
+}
+
+# --- gum picker -------------------------------------------------------------
+
+pick_gum() {
+  gum_theme
+  local args=(choose --no-limit --header "$TITLE — space to toggle, enter to start" --cursor "▸ ")
+  local p choice status=0 tmp
+  for p in "${processes[@]}"; do
+    args+=(--selected "$p")
+  done
+
+  tmp=$(mktemp) || die "mktemp failed"
+  gum "${args[@]}" "${processes[@]}" >"$tmp" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    rm -f "$tmp"
+    exit "$status"
+  fi
+
+  selected=()
+  while IFS= read -r choice || [[ -n "$choice" ]]; do
+    [[ -n "$choice" ]] && selected+=("$choice")
+  done <"$tmp"
+  rm -f "$tmp"
+
+  if ((${#selected[@]} == 0)); then
+    printf '\n  nothing selected\n' >&2
+    exit 1
+  fi
+}
+
+# --- built-in checkbox TUI --------------------------------------------------
+
+restore_tty() {
+  stty echo 2>/dev/null || true
+  tput cnorm 2>/dev/null || true
+}
+
+read_key() {
+  local k rest
+  IFS= read -rsn1 k || return 1
+  if [[ "$k" == $'\x1b' ]]; then
+    IFS= read -rsn2 rest || true
+    case "$rest" in
+      '[A') printf 'up' ;;
+      '[B') printf 'down' ;;
+      *) printf 'esc' ;;
+    esac
+    return 0
+  fi
+  case "$k" in
+    '') printf 'enter' ;;
+    ' ') printf 'space' ;;
+    j | J) printf 'down' ;;
+    k | K) printf 'up' ;;
+    a | A) printf 'all' ;;
+    n | N) printf 'none' ;;
+    q | Q) printf 'quit' ;;
+    *) printf 'other' ;;
+  esac
+}
+
+draw_picker() {
+  local i mark pointer count=0
+  printf '\033[H\033[2J'
+  printf '\n'
+  printf '  \033[1;36m%s\033[0m  \033[2mpick apps to start\033[0m\n' "$TITLE"
+  printf '  \033[2m─────────────────────────────────────\033[0m\n'
+  printf '\n'
+  for i in "${!processes[@]}"; do
+    if ((on[i])); then
+      mark='\033[32m[x]\033[0m'
+    else
+      mark='\033[2m[ ]\033[0m'
+    fi
+    if ((i == cursor)); then
+      pointer='\033[1;36m▸\033[0m'
+    else
+      pointer=' '
+    fi
+    printf '  %b %b  %s\n' "$pointer" "$mark" "${processes[i]}"
+    ((on[i])) && ((count++)) || true
+  done
+  printf '\n'
+  printf '  \033[2m↑↓/jk move   space toggle   a all   n none\033[0m\n'
+  printf '  \033[2menter start (%s)   q quit\033[0m\n' "$count selected"
+}
+
+pick_builtin() {
+  local i cursor=0
+  local -a on=()
+  for i in "${!processes[@]}"; do
+    on[i]=1
+  done
+
+  tput civis
+  stty -echo
+  trap 'restore_tty; exit 130' INT
+  trap restore_tty EXIT
+
+  while true; do
+    draw_picker
+    case "$(read_key)" in
+      up)
+        cursor=$(((cursor - 1 + ${#processes[@]}) % ${#processes[@]}))
+        ;;
+      down)
+        cursor=$(((cursor + 1) % ${#processes[@]}))
+        ;;
+      space)
+        if ((on[cursor])); then on[cursor]=0; else on[cursor]=1; fi
+        ;;
+      all)
+        for i in "${!processes[@]}"; do on[i]=1; done
+        ;;
+      none)
+        for i in "${!processes[@]}"; do on[i]=0; done
+        ;;
+      enter)
+        restore_tty
+        trap - INT EXIT
+        selected=()
+        for i in "${!processes[@]}"; do
+          ((on[i])) && selected+=("${processes[i]}")
+        done
+        if ((${#selected[@]} == 0)); then
+          printf '\n  nothing selected\n' >&2
+          exit 1
+        fi
+        return 0
+        ;;
+      quit | esc)
+        restore_tty
+        trap - INT EXIT
+        exit 1
+        ;;
+    esac
+  done
+}
+
+pick_processes() {
+  [[ -t 0 && -t 1 ]] || die "not a tty — use --all or -l ui,auth"
+  if command -v gum >/dev/null 2>&1; then
+    pick_gum
+    return
+  fi
+  pick_builtin
+}
+
+# --- args -------------------------------------------------------------------
+
+WANT_PREBOOT_PROMPT=true
+WANT_STREAM=false
+MODE="pick"
+LIST=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --all)
+      MODE="all"
+      shift
+      ;;
+    --no-preboot | --no-infra)
+      WANT_PREBOOT_PROMPT=false
+      shift
+      ;;
+    --stream)
+      WANT_STREAM=true
+      shift
+      ;;
+    -l)
+      MODE="list"
+      LIST="${2:-}"
+      [[ -n "$LIST" ]] || die "-l needs a comma-separated list"
+      shift 2
+      ;;
+    -l*)
+      MODE="list"
+      LIST="${1#-l}"
+      shift
+      ;;
+    *)
+      die "unknown option: $1"
+      ;;
+  esac
+done
+
+load_config
+load_processes
+
+selected=()
+case "$MODE" in
+  all)
+    selected=("${processes[@]}")
+    ;;
+  list)
+    IFS=',' read -ra selected <<<"$LIST"
+    ;;
+  pick)
+    pick_processes
+    ;;
+esac
+
+maybe_run_preboot
+if [[ "$WANT_STREAM" == true ]]; then
+  start_overmind_stream
+fi
+start_mprocs
